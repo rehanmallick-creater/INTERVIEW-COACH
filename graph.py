@@ -1,0 +1,262 @@
+"""Interview Prep Coach - LangGraph core.
+
+Flow:
+    START -> ask_question -> get_answer (interrupt) -> evaluate -> route
+                 ^                                                  |
+                 |------------------ more questions ----------------|
+                                                                    |
+                                         done / user quits -> final_report -> END
+
+Key LangGraph features used:
+    * Typed state with reducers (transcript accumulates)
+    * Human-in-the-loop via interrupt() + Command(resume=...)
+    * Checkpointing (MemorySaver) so each session resumes by thread_id
+    * Conditional edges (continue vs. finish)
+    * Adaptive behaviour: difficulty and topic selection depend on past scores
+
+Install:  uv pip install langgraph langchain langchain-groq python-dotenv pydantic
+.env:     GROQ_API_KEY=...   and   MODEL="openai/gpt-oss-120b"
+"""
+from __future__ import annotations
+
+# --- standard library ---
+import operator
+import os
+from typing import Annotated, Literal, TypedDict
+
+# --- third-party ---
+from dotenv import load_dotenv
+from langchain.chat_models import init_chat_model
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
+from pydantic import BaseModel, Field
+
+# Copy the values from the .env file into os.environ (variables already set in the shell win).
+load_dotenv()
+
+QUIT_WORDS = {"quit", "exit", "stop", "end"}
+
+
+# ----------------------------------------------------------------------------
+# State
+# ----------------------------------------------------------------------------
+class InterviewState(TypedDict, total=False):
+    # config (set once)
+    role: str
+    experience: str  # e.g. "fresher", "2 years", "senior"
+    max_questions: int
+
+    # live progress
+    question_num: int
+    current_question: str
+    current_topic: str
+    difficulty: Literal["easy", "medium", "hard"]
+    pending_answer: str
+    ended_early: bool
+
+    # accumulated data
+    transcript: Annotated[list[dict], operator.add]
+    topic_scores: dict[str, list[int]]
+
+    # output
+    report: str
+
+
+# ----------------------------------------------------------------------------
+# Structured LLM outputs
+# ----------------------------------------------------------------------------
+class NextQuestion(BaseModel):
+    question: str = Field(description="One interview question, self-contained.")
+    topic: str = Field(description="Short topic label, 1-3 words, e.g. 'SQL joins'.")
+
+
+class Evaluation(BaseModel):
+    score: int = Field(ge=1, le=10, description="Score from 1 (poor) to 10 (excellent).")
+    strengths: str = Field(description="What the candidate did well, 1-2 sentences.")
+    improvements: str = Field(description="What was missing or wrong, 1-3 sentences.")
+    model_answer_hint: str = Field(description="Key points a strong answer would cover.")
+
+
+# ----------------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------------
+def get_llm():
+    """Groq-hosted model. Reads MODEL (e.g. 'openai/gpt-oss-120b') and GROQ_API_KEY from the environment."""
+    if not os.getenv("GROQ_API_KEY"):
+        raise RuntimeError("GROQ_API_KEY is not set. Add it to your .env file.")
+
+    return init_chat_model(
+        os.getenv("MODEL", "openai/gpt-oss-120b"),
+        model_provider="groq",  # needed: without it "openai/..." is mistaken for an OpenAI model
+        temperature=0.4,
+    )
+
+
+def average(scores: list[int]) -> float:
+    """Mean of a list of scores, or 0.0 for an empty list."""
+    return sum(scores) / len(scores) if scores else 0.0
+
+
+def weakest_topics(topic_scores: dict[str, list[int]], n: int = 2) -> list[str]:
+    """Up to n topics whose average score is below 7, weakest first."""
+    ranked = sorted(topic_scores.items(), key=lambda kv: average(kv[1]))
+    return [t for t, s in ranked if average(s) < 7][:n]
+
+
+def next_difficulty(transcript: list[dict], current: str) -> str:
+    """Move up if the last two answers were strong, down if they were weak."""
+    recent = [t["score"] for t in transcript[-2:]]
+    if len(recent) < 2:
+        return current
+    avg = sum(recent) / len(recent)
+    levels = ["easy", "medium", "hard"]
+    i = levels.index(current)
+    if avg >= 8:
+        i = min(i + 1, 2)
+    elif avg <= 4:
+        i = max(i - 1, 0)
+    return levels[i]
+
+
+# ----------------------------------------------------------------------------
+# Graph
+# ----------------------------------------------------------------------------
+def build_graph(llm=None, checkpointer=None):
+    """Create the interview graph. Pass your own llm or checkpointer to override the defaults (handy in tests)."""
+    llm = llm or get_llm()
+    question_llm = llm.with_structured_output(NextQuestion)
+    eval_llm = llm.with_structured_output(Evaluation)
+
+    def ask_question(state: InterviewState) -> dict:
+        """Ask the LLM for the next question, favouring topics the candidate is weak in."""
+        asked = [t["question"] for t in state.get("transcript", [])]
+        weak = weakest_topics(state.get("topic_scores", {}))
+        difficulty = state.get("difficulty", "medium")
+
+        focus = (
+            f"The candidate is weak in: {', '.join(weak)}. Prefer one of these topics."
+            if weak
+            else "Cover a topic not yet asked about."
+        )
+        prompt = (
+            f"You are a senior interviewer hiring for a {state['role']} "
+            f"(candidate level: {state['experience']}).\n"
+            f"Ask ONE {difficulty} interview question.\n{focus}\n"
+            f"Questions already asked (do not repeat): {asked or 'none'}.\n"
+            "Mix technical and practical/behavioural questions appropriately for the role."
+        )
+        q: NextQuestion = question_llm.invoke(prompt)
+        return {
+            "current_question": q.question,
+            "current_topic": q.topic,
+            "difficulty": difficulty,
+            "question_num": state.get("question_num", 0) + 1,
+        }
+
+    def get_answer(state: InterviewState) -> dict:
+        """Pause the graph and wait for the candidate's answer."""
+        # Pauses the graph. Resumes with Command(resume="<answer text>").
+        answer = interrupt(
+            {
+                "question": state["current_question"],
+                "topic": state["current_topic"],
+                "difficulty": state["difficulty"],
+                "number": state["question_num"],
+                "total": state["max_questions"],
+            }
+        )
+        return {"pending_answer": answer}
+
+    def evaluate(state: InterviewState) -> dict:
+        """Score the answer with the LLM, or stop early if the candidate typed a quit word."""
+        answer = state["pending_answer"].strip()
+        if answer.lower() in QUIT_WORDS:
+            return {"ended_early": True, "question_num": state["question_num"] - 1}
+
+        ev: Evaluation = eval_llm.invoke(
+            f"Role: {state['role']} ({state['experience']}).\n"
+            f"Question ({state['difficulty']}): {state['current_question']}\n"
+            f"Candidate answer: {answer or '(no answer)'}\n\n"
+            "Evaluate strictly but constructively."
+        )
+        topic = state["current_topic"]
+        scores = {k: list(v) for k, v in state.get("topic_scores", {}).items()}
+        scores.setdefault(topic, []).append(ev.score)
+
+        entry = {
+            "number": state["question_num"],
+            "topic": topic,
+            "difficulty": state["difficulty"],
+            "question": state["current_question"],
+            "answer": answer,
+            "score": ev.score,
+            "strengths": ev.strengths,
+            "improvements": ev.improvements,
+            "hint": ev.model_answer_hint,
+        }
+        history = state.get("transcript", []) + [entry]
+        return {
+            "transcript": [entry],
+            "topic_scores": scores,
+            "difficulty": next_difficulty(history, state["difficulty"]),
+        }
+
+    def route(state: InterviewState) -> Literal["ask_question", "final_report"]:
+        """Go to the final report when the interview is over, otherwise ask another question."""
+        if state.get("ended_early") or state["question_num"] >= state["max_questions"]:
+            return "final_report"
+        return "ask_question"
+
+    def final_report(state: InterviewState) -> dict:
+        """Build the markdown report: overall score, scores by topic, and an LLM-written study plan."""
+        transcript = state.get("transcript", [])
+        if not transcript:
+            return {"report": "No answers were recorded, so there is nothing to report yet."}
+
+        overall = average([t["score"] for t in transcript])
+        by_topic = {t: round(average(s), 1) for t, s in state.get("topic_scores", {}).items()}
+        summary_input = "\n".join(
+            f"Q{t['number']} [{t['topic']}, {t['difficulty']}] score {t['score']}/10 - {t['improvements']}"
+            for t in transcript
+        )
+        msg = llm.invoke(
+            f"Write a concise interview performance report for a {state['role']} candidate "
+            f"({state['experience']}). Overall average: {overall:.1f}/10. "
+            f"Scores by topic: {by_topic}.\nPer-question notes:\n{summary_input}\n\n"
+            "Format in markdown with sections: Overall Verdict, Strengths, Weak Areas, "
+            "and a 5-item Study Plan (specific, actionable)."
+        )
+        body = getattr(msg, "content", str(msg))
+        if isinstance(body, list):  # some providers return content blocks
+            body = "".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in body)
+        header = f"**Overall score: {overall:.1f}/10** across {len(transcript)} question(s)\n\n"
+        return {"report": header + body}
+
+    g = StateGraph(InterviewState)
+    g.add_node("ask_question", ask_question)
+    g.add_node("get_answer", get_answer)
+    g.add_node("evaluate", evaluate)
+    g.add_node("final_report", final_report)
+
+    g.add_edge(START, "ask_question")
+    g.add_edge("ask_question", "get_answer")
+    g.add_edge("get_answer", "evaluate")
+    g.add_conditional_edges("evaluate", route, ["ask_question", "final_report"])
+    g.add_edge("final_report", END)
+
+    return g.compile(checkpointer=checkpointer or MemorySaver())
+
+
+def initial_state(role: str, experience: str, max_questions: int = 5) -> InterviewState:
+    """Starting state for a new interview session."""
+    return {
+        "role": role,
+        "experience": experience,
+        "max_questions": max_questions,
+        "question_num": 0,
+        "difficulty": "medium",
+        "transcript": [],
+        "topic_scores": {},
+        "ended_early": False,
+    }
