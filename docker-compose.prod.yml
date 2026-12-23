@@ -1,0 +1,17 @@
+# Production stack: pulls ready-made images from ECR instead of building on the server.
+# The deploy workflow sets REGISTRY and IMAGE_TAG. For local development keep using docker-compose.yml.
+services:
+  backend:
+    image: ${REGISTRY}/interview-coach-backend:${IMAGE_TAG:-latest}
+    env_file: .env # GROQ_API_KEY, MODEL (lives only on the server, never in the repo)
+    restart: unless-stopped
+    expose:
+      - "8000"
+
+  frontend:
+    image: ${REGISTRY}/interview-coach-frontend:${IMAGE_TAG:-latest}
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
