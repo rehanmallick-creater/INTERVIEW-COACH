@@ -75,35 +75,20 @@ jobs:
       group: deploy-production
       cancel-in-progress: false
     permissions:
-      id-token: write # lets this job ask GitHub for a short-lived token that AWS trusts
       contents: read
     env:
       AWS_REGION: ap-south-1
-      AWS_ROLE_ARN: arn:aws:iam::492133189901:role/github-actions-deploy
       INSTANCE_ID: i-092ea78bdc39d9cb0
       APP_DIR: /home/ubuntu/interview-coach
     steps:
       - uses: actions/checkout@v4
 
-      - name: Debug - show OIDC claims (temporary)
-        run: |
-          python3 - <<'PY'
-          import os, json, base64, urllib.request
-          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=sts.amazonaws.com"
-          req = urllib.request.Request(url, headers={"Authorization": "bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
-          token = json.load(urllib.request.urlopen(req))["value"]
-          payload = token.split(".")[1]
-          payload += "=" * (-len(payload) % 4)
-          claims = json.loads(base64.urlsafe_b64decode(payload))
-          for k in ("iss", "aud", "sub", "repository", "ref"):
-              print(k, "=", claims.get(k))
-          PY
-
-      # Exchanges GitHub's token for temporary AWS credentials. No access keys are stored.
+      # Uses the access keys stored as GitHub secrets (Settings > Secrets and variables > Actions).
       - name: Sign in to AWS
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Sign in to ECR
