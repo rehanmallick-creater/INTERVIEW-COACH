@@ -20,8 +20,10 @@ Install:  uv pip install langgraph langchain langchain-groq python-dotenv pydant
 from __future__ import annotations
 
 # --- standard library ---
+import json
 import operator
 import os
+import re
 from typing import Annotated, Literal, TypedDict
 
 # --- third-party ---
@@ -36,6 +38,7 @@ from pydantic import BaseModel, Field
 load_dotenv()
 
 QUIT_WORDS = {"quit", "exit", "stop", "end"}
+MAX_ATTEMPTS = 3  # tries at structured output before falling back to plain JSON
 
 
 # ----------------------------------------------------------------------------
@@ -93,6 +96,43 @@ def get_llm():
     )
 
 
+def message_text(msg) -> str:
+    """Plain text of an LLM reply (some providers return a list of content blocks)."""
+    body = getattr(msg, "content", str(msg))
+    if isinstance(body, list):
+        body = "".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in body)
+    return body
+
+
+def structured_call(llm, schema, prompt: str):
+    """Get a `schema` object from the LLM, tolerating models that sometimes skip the tool call.
+
+    1. Normal structured output (tool calling), retried a few times. Some models, e.g. on Groq,
+       now and then answer in plain text and the API rejects it with 'tool_use_failed'.
+    2. Fallback: ask for plain JSON and validate it ourselves.
+    """
+    runnable = llm.with_structured_output(schema)
+    last_error = None
+    for _ in range(MAX_ATTEMPTS):
+        try:
+            result = runnable.invoke(prompt)
+            if result is not None:
+                return result
+        except Exception as e:  # provider 400s, validation errors, ...
+            last_error = e
+
+    json_prompt = (
+        f"{prompt}\n\nReply with ONLY a JSON object and no other text, matching this JSON schema:\n"
+        f"{json.dumps(schema.model_json_schema())}"
+    )
+    try:
+        text = message_text(llm.invoke(json_prompt))
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        return schema.model_validate_json(match.group(0))
+    except Exception as e:
+        raise RuntimeError(f"The model did not return valid structured output: {last_error or e}") from e
+
+
 def average(scores: list[int]) -> float:
     """Mean of a list of scores, or 0.0 for an empty list."""
     return sum(scores) / len(scores) if scores else 0.0
@@ -125,8 +165,6 @@ def next_difficulty(transcript: list[dict], current: str) -> str:
 def build_graph(llm=None, checkpointer=None):
     """Create the interview graph. Pass your own llm or checkpointer to override the defaults (handy in tests)."""
     llm = llm or get_llm()
-    question_llm = llm.with_structured_output(NextQuestion)
-    eval_llm = llm.with_structured_output(Evaluation)
 
     def ask_question(state: InterviewState) -> dict:
         """Ask the LLM for the next question, favouring topics the candidate is weak in."""
@@ -146,7 +184,7 @@ def build_graph(llm=None, checkpointer=None):
             f"Questions already asked (do not repeat): {asked or 'none'}.\n"
             "Mix technical and practical/behavioural questions appropriately for the role."
         )
-        q: NextQuestion = question_llm.invoke(prompt)
+        q: NextQuestion = structured_call(llm, NextQuestion, prompt)
         return {
             "current_question": q.question,
             "current_topic": q.topic,
@@ -174,11 +212,13 @@ def build_graph(llm=None, checkpointer=None):
         if answer.lower() in QUIT_WORDS:
             return {"ended_early": True, "question_num": state["question_num"] - 1}
 
-        ev: Evaluation = eval_llm.invoke(
+        ev: Evaluation = structured_call(
+            llm,
+            Evaluation,
             f"Role: {state['role']} ({state['experience']}).\n"
             f"Question ({state['difficulty']}): {state['current_question']}\n"
             f"Candidate answer: {answer or '(no answer)'}\n\n"
-            "Evaluate strictly but constructively."
+            "Evaluate strictly but constructively.",
         )
         topic = state["current_topic"]
         scores = {k: list(v) for k, v in state.get("topic_scores", {}).items()}
@@ -227,9 +267,7 @@ def build_graph(llm=None, checkpointer=None):
             "Format in markdown with sections: Overall Verdict, Strengths, Weak Areas, "
             "and a 5-item Study Plan (specific, actionable)."
         )
-        body = getattr(msg, "content", str(msg))
-        if isinstance(body, list):  # some providers return content blocks
-            body = "".join(b.get("text", "") if isinstance(b, dict) else str(b) for b in body)
+        body = message_text(msg)
         header = f"**Overall score: {overall:.1f}/10** across {len(transcript)} question(s)\n\n"
         return {"report": header + body}
 
