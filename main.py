@@ -1,8 +1,9 @@
-"""FastAPI backend for the Interview Prep Coach.
+"""FastAPI backend for the Interview Coach.
 
 Run:  uvicorn main:app --reload --port 8000
 """
 import uuid
+from typing import Literal
 
 from dotenv import load_dotenv
 
@@ -15,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from graph import build_graph, initial_state
 
-app = FastAPI(title="Interview Prep Coach API")
+app = FastAPI(title="Interview Coach API")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -45,10 +46,13 @@ class StartRequest(BaseModel):
     role: str = Field(min_length=2, max_length=100)
     experience: str = Field(default="fresher", max_length=50)
     max_questions: int = Field(default=5, ge=1, le=15)
+    mode: Literal["easy", "medium", "hard", "adaptive"] = "adaptive"
+    format: Literal["mcq", "written", "mixed"] = "mixed"
 
 
 class AnswerRequest(BaseModel):
-    answer: str = Field(max_length=5000)
+    answer: str = Field(default="", max_length=5000)  # written answer, or "quit"
+    choice: int | None = Field(default=None, ge=0, le=3)  # picked option of a multiple choice question
 
 
 def shape(session_id: str, result: dict, feedback: dict | None = None) -> dict:
@@ -81,7 +85,7 @@ def start_session(req: StartRequest):
     session_id = uuid.uuid4().hex
     try:
         result = graph.invoke(
-            initial_state(req.role.strip(), req.experience.strip(), req.max_questions),
+            initial_state(req.role.strip(), req.experience.strip(), req.max_questions, req.mode, req.format),
             cfg(session_id),
         )
     except Exception as e:
@@ -100,7 +104,7 @@ def answer(session_id: str, req: AnswerRequest):
 
     before = len(snapshot.values.get("transcript", []))
     try:
-        result = graph.invoke(Command(resume=req.answer), cfg(session_id))
+        result = graph.invoke(Command(resume={"answer": req.answer, "choice": req.choice}), cfg(session_id))
     except Exception as e:
         raise HTTPException(502, f"LLM call failed: {e}")
 

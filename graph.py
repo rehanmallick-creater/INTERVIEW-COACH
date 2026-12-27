@@ -1,4 +1,4 @@
-"""Interview Prep Coach - LangGraph core.
+"""Interview Coach - LangGraph core.
 
 Flow:
     START -> ask_question -> get_answer (interrupt) -> evaluate -> route
@@ -12,7 +12,8 @@ Key LangGraph features used:
     * Human-in-the-loop via interrupt() + Command(resume=...)
     * Checkpointing (MemorySaver) so each session resumes by thread_id
     * Conditional edges (continue vs. finish)
-    * Adaptive behaviour: difficulty and topic selection depend on past scores
+    * Modes: easy / medium / hard stay fixed; "adaptive" moves difficulty with past scores
+    * Two question types: multiple choice (graded in code) and written (graded by the LLM)
 
 Install:  uv pip install langgraph langchain langchain-groq python-dotenv pydantic
 .env:     GROQ_API_KEY=...   and   MODEL="openai/gpt-oss-120b"
@@ -23,6 +24,7 @@ from __future__ import annotations
 import json
 import operator
 import os
+import random
 import re
 from typing import Annotated, Literal, TypedDict
 
@@ -32,7 +34,7 @@ from langchain.chat_models import init_chat_model
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 # Copy the values from the .env file into os.environ (variables already set in the shell win).
 load_dotenv()
@@ -49,13 +51,20 @@ class InterviewState(TypedDict, total=False):
     role: str
     experience: str  # e.g. "fresher", "2 years", "senior"
     max_questions: int
+    mode: Literal["easy", "medium", "hard", "adaptive"]
+    format: Literal["mcq", "written", "mixed"]
 
     # live progress
     question_num: int
     current_question: str
     current_topic: str
+    qtype: Literal["mcq", "written"]
+    current_options: list[str]  # multiple choice only
+    correct_index: int  # multiple choice only: the answer key stays on the server
+    current_explanation: str  # multiple choice only
     difficulty: Literal["easy", "medium", "hard"]
     pending_answer: str
+    pending_choice: int | None
     ended_early: bool
 
     # accumulated data
@@ -70,8 +79,30 @@ class InterviewState(TypedDict, total=False):
 # Structured LLM outputs
 # ----------------------------------------------------------------------------
 class NextQuestion(BaseModel):
+    """A written (open-ended) question."""
+
     question: str = Field(description="One interview question, self-contained.")
     topic: str = Field(description="Short topic label, 1-3 words, e.g. 'SQL joins'.")
+
+
+_LETTER_PREFIX = re.compile(r"^\s*[A-Da-d]\s*[\).:\-]\s+")  # "A) ", "b. ", "C: ", "D - "
+
+
+class McqQuestion(BaseModel):
+    question: str = Field(description="One multiple choice question, self-contained.")
+    topic: str = Field(description="Short topic label, 1-3 words, e.g. 'SQL joins'.")
+    options: list[str] = Field(description="Exactly four distinct answer options, without letters like 'A)'.")
+    correct_index: int = Field(description="Index (0 to 3) of the single correct option in `options`.")
+    explanation: str = Field(description="1-2 sentences on why the correct option is right.")
+
+    @model_validator(mode="after")
+    def _check(self):
+        self.options = [_LETTER_PREFIX.sub("", o).strip() for o in self.options]
+        if len(self.options) != 4 or not all(self.options) or len({o.lower() for o in self.options}) != 4:
+            raise ValueError("a multiple choice question needs exactly four distinct, non-empty options")
+        if not 0 <= self.correct_index < 4:
+            raise ValueError("correct_index must be between 0 and 3")
+        return self
 
 
 class Evaluation(BaseModel):
@@ -144,6 +175,15 @@ def weakest_topics(topic_scores: dict[str, list[int]], n: int = 2) -> list[str]:
     return [t for t, s in ranked if average(s) < 7][:n]
 
 
+def pick_type(fmt: str, number: int) -> str:
+    """Which kind of question comes next. 'mixed' alternates: multiple choice, written, multiple choice, ..."""
+    if fmt == "mcq":
+        return "mcq"
+    if fmt == "written":
+        return "written"
+    return "mcq" if number % 2 == 1 else "written"
+
+
 def next_difficulty(transcript: list[dict], current: str) -> str:
     """Move up if the last two answers were strong, down if they were weak."""
     recent = [t["score"] for t in transcript[-2:]]
@@ -177,70 +217,126 @@ def build_graph(llm=None, checkpointer=None):
             if weak
             else "Cover a topic not yet asked about."
         )
+        number = state.get("question_num", 0) + 1
+        qtype = pick_type(state.get("format", "mixed"), number)
+        style = (
+            "Ask ONE multiple choice question with exactly four options and one correct answer."
+            if qtype == "mcq"
+            else "Ask ONE open question that can be answered in a few sentences."
+        )
         prompt = (
             f"You are a senior interviewer hiring for a {state['role']} "
             f"(candidate level: {state['experience']}).\n"
-            f"Ask ONE {difficulty} interview question.\n{focus}\n"
+            f"{style} Difficulty: {difficulty}.\n{focus}\n"
             f"Questions already asked (do not repeat): {asked or 'none'}.\n"
-            "Mix technical and practical/behavioural questions appropriately for the role."
+            "Mix technical and practical questions appropriately for the role."
         )
-        q: NextQuestion = structured_call(llm, NextQuestion, prompt)
+
+        if qtype == "mcq":
+            q: McqQuestion = structured_call(llm, McqQuestion, prompt)
+            # Models like to put the right answer first, so shuffle and track where it went.
+            order = list(range(4))
+            random.shuffle(order)
+            return {
+                "current_question": q.question,
+                "current_topic": q.topic,
+                "qtype": "mcq",
+                "current_options": [q.options[i] for i in order],
+                "correct_index": order.index(q.correct_index),
+                "current_explanation": q.explanation,
+                "difficulty": difficulty,
+                "question_num": number,
+            }
+
+        w: NextQuestion = structured_call(llm, NextQuestion, prompt)
         return {
-            "current_question": q.question,
-            "current_topic": q.topic,
+            "current_question": w.question,
+            "current_topic": w.topic,
+            "qtype": "written",
+            "current_options": [],
             "difficulty": difficulty,
-            "question_num": state.get("question_num", 0) + 1,
+            "question_num": number,
         }
 
     def get_answer(state: InterviewState) -> dict:
         """Pause the graph and wait for the candidate's answer."""
-        # Pauses the graph. Resumes with Command(resume="<answer text>").
-        answer = interrupt(
+        # Pauses the graph. Resumes with Command(resume={"answer": "...", "choice": 2}).
+        # The payload below is what the browser sees. It never includes the answer key.
+        reply = interrupt(
             {
                 "question": state["current_question"],
                 "topic": state["current_topic"],
                 "difficulty": state["difficulty"],
+                "qtype": state["qtype"],
+                "options": state.get("current_options", []),
                 "number": state["question_num"],
                 "total": state["max_questions"],
             }
         )
-        return {"pending_answer": answer}
+        if isinstance(reply, str):
+            reply = {"answer": reply}
+        return {"pending_answer": reply.get("answer") or "", "pending_choice": reply.get("choice")}
 
     def evaluate(state: InterviewState) -> dict:
-        """Score the answer with the LLM, or stop early if the candidate typed a quit word."""
+        """Score the answer, or stop early if the candidate quit."""
         answer = state["pending_answer"].strip()
         if answer.lower() in QUIT_WORDS:
             return {"ended_early": True, "question_num": state["question_num"] - 1}
 
-        ev: Evaluation = structured_call(
-            llm,
-            Evaluation,
-            f"Role: {state['role']} ({state['experience']}).\n"
-            f"Question ({state['difficulty']}): {state['current_question']}\n"
-            f"Candidate answer: {answer or '(no answer)'}\n\n"
-            "Evaluate strictly but constructively.",
-        )
-        topic = state["current_topic"]
-        scores = {k: list(v) for k, v in state.get("topic_scores", {}).items()}
-        scores.setdefault(topic, []).append(ev.score)
-
+        qtype = state["qtype"]
         entry = {
             "number": state["question_num"],
-            "topic": topic,
+            "qtype": qtype,
+            "topic": state["current_topic"],
             "difficulty": state["difficulty"],
             "question": state["current_question"],
+            "options": state.get("current_options", []),
             "answer": answer,
-            "score": ev.score,
-            "strengths": ev.strengths,
-            "improvements": ev.improvements,
-            "hint": ev.model_answer_hint,
         }
+
+        if qtype == "mcq":
+            # Multiple choice is graded in plain code: no LLM call, so it is instant and always fair.
+            chosen = state.get("pending_choice")
+            correct = chosen == state["correct_index"]
+            entry.update(
+                score=10 if correct else 0,
+                correct=correct,
+                correct_index=state["correct_index"],
+                chosen=chosen,
+                strengths="",
+                improvements="",
+                hint=state["current_explanation"],
+            )
+        else:
+            ev: Evaluation = structured_call(
+                llm,
+                Evaluation,
+                f"Role: {state['role']} ({state['experience']}).\n"
+                f"Question ({state['difficulty']}): {state['current_question']}\n"
+                f"Candidate answer: {answer or '(no answer)'}\n\n"
+                "Evaluate strictly but constructively.",
+            )
+            entry.update(
+                score=ev.score,
+                correct=ev.score >= 7,
+                correct_index=None,
+                chosen=None,
+                strengths=ev.strengths,
+                improvements=ev.improvements,
+                hint=ev.model_answer_hint,
+            )
+
+        topic = state["current_topic"]
+        scores = {k: list(v) for k, v in state.get("topic_scores", {}).items()}
+        scores.setdefault(topic, []).append(entry["score"])
+
         history = state.get("transcript", []) + [entry]
-        return {
-            "transcript": [entry],
-            "topic_scores": scores,
-            "difficulty": next_difficulty(history, state["difficulty"]),
-        }
+        # Fixed modes keep their level. Only "adaptive" moves it up or down.
+        if state.get("mode", "adaptive") == "adaptive":
+            difficulty = next_difficulty(history, state["difficulty"])
+        else:
+            difficulty = state["difficulty"]
+        return {"transcript": [entry], "topic_scores": scores, "difficulty": difficulty}
 
     def route(state: InterviewState) -> Literal["ask_question", "final_report"]:
         """Go to the final report when the interview is over, otherwise ask another question."""
@@ -257,7 +353,7 @@ def build_graph(llm=None, checkpointer=None):
         overall = average([t["score"] for t in transcript])
         by_topic = {t: round(average(s), 1) for t, s in state.get("topic_scores", {}).items()}
         summary_input = "\n".join(
-            f"Q{t['number']} [{t['topic']}, {t['difficulty']}] score {t['score']}/10 - {t['improvements']}"
+            f"Q{t['number']} [{t['topic']}, {t['difficulty']}, {t['qtype']}] score {t['score']}/10 - {t['improvements'] or t['hint']}"
             for t in transcript
         )
         msg = llm.invoke(
@@ -286,14 +382,18 @@ def build_graph(llm=None, checkpointer=None):
     return g.compile(checkpointer=checkpointer or MemorySaver())
 
 
-def initial_state(role: str, experience: str, max_questions: int = 5) -> InterviewState:
+def initial_state(
+    role: str, experience: str, max_questions: int = 5, mode: str = "adaptive", fmt: str = "mixed"
+) -> InterviewState:
     """Starting state for a new interview session."""
     return {
         "role": role,
         "experience": experience,
         "max_questions": max_questions,
+        "mode": mode,
+        "format": fmt,
         "question_num": 0,
-        "difficulty": "medium",
+        "difficulty": mode if mode in ("easy", "medium", "hard") else "medium",
         "transcript": [],
         "topic_scores": {},
         "ended_early": False,
