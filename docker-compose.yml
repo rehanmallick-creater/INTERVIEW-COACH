@@ -1,12 +1,32 @@
-# Run the whole app:  docker compose up --build
+# Run the whole app locally:  docker compose up --build
 # Then open http://localhost  (or http://localhost:8080 if you set HOST_PORT=8080)
 services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: coach
+      POSTGRES_DB: coach
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-dev-password}
+    volumes:
+      - pgdata:/var/lib/postgresql/data # the data survives container restarts
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U coach -d coach"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   backend:
     build: .
-    env_file: .env            # GROQ_API_KEY, MODEL
+    env_file: .env # GROQ_API_KEY, MODEL, SECRET_KEY, optional Google login settings
+    environment:
+      DATABASE_URL: postgresql+psycopg://coach:${POSTGRES_PASSWORD:-local-dev-password}@db:5432/coach
+    depends_on:
+      db:
+        condition: service_healthy
     restart: unless-stopped
     expose:
-      - "8000"                # reachable by nginx only, not published to the internet
+      - "8000" # reachable by nginx only, not published to the internet
 
   frontend:
     build: ./frontend
@@ -15,3 +35,6 @@ services:
     depends_on:
       - backend
     restart: unless-stopped
+
+volumes:
+  pgdata:

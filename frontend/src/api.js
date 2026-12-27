@@ -1,10 +1,11 @@
-async function post(path, body) {
+async function request(method, path, body) {
   let res;
   try {
     res = await fetch(path, {
-      method: "POST",
+      method,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      credentials: "same-origin", // sends the login cookie
+      body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
     throw new Error("Can't reach the server. Check your connection and try again.");
@@ -17,5 +18,10 @@ async function post(path, body) {
   return data;
 }
 
-export const startSession = (config) => post("/api/sessions", config);
-export const sendAnswer = (sessionId, payload) => post(`/api/sessions/${sessionId}/answer`, payload);
+export const startSession = (config) => request("POST", "/api/sessions", config);
+export const sendAnswer = (sessionId, payload) => request("POST", `/api/sessions/${sessionId}/answer`, payload);
+export const getMe = () => request("GET", "/api/me");
+export const logout = () => request("POST", "/api/auth/logout");
+export const getHistory = () => request("GET", "/api/history");
+export const getInterview = (id) => request("GET", `/api/history/${id}`);
+export const deleteHistory = () => request("DELETE", "/api/history");

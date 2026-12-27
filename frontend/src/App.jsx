@@ -1,9 +1,10 @@
-import { useState } from "react";
-import { sendAnswer, startSession } from "./api.js";
+import { useEffect, useState } from "react";
+import { getMe, logout, sendAnswer, startSession } from "./api.js";
 import Setup from "./components/Setup.jsx";
 import QuestionView from "./components/QuestionView.jsx";
 import FeedbackView from "./components/FeedbackView.jsx";
 import Results from "./components/Results.jsx";
+import Progress from "./components/Progress.jsx";
 
 // The screen shown is decided by one value, `phase`: setup -> question -> feedback -> (next question ...) -> results.
 export default function App() {
@@ -16,6 +17,25 @@ export default function App() {
   const [finished, setFinished] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [view, setView] = useState("practice"); // practice | progress
+  const [me, setMe] = useState({ auth_enabled: false, user: null });
+  const inRound = phase === "question" || phase === "feedback";
+
+  // Who is signed in? Asked once when the page loads.
+  useEffect(() => {
+    getMe().then(setMe).catch(() => {});
+    if (new URLSearchParams(window.location.search).get("login") === "failed") {
+      setError("Google sign-in didn't finish. Try again.");
+      window.history.replaceState({}, "", "/");
+    }
+  }, []);
+
+  async function signOut() {
+    await logout().catch(() => {});
+    setMe((m) => ({ ...m, user: null }));
+    setView("practice");
+    setPhase("setup");
+  }
 
   async function start(cfg) {
     setLoading(true);
@@ -81,11 +101,33 @@ export default function App() {
             </span>
             Interview Coach
           </span>
-          {config && phase !== "setup" && (
-            <span className="top-info">
-              {config.role}, {config.mode} mode
-            </span>
+          {me.auth_enabled && (
+            <nav className="tabs" aria-label="Sections">
+              <button className={view === "practice" ? "on" : ""} disabled={inRound} onClick={() => setView("practice")}>
+                Practice
+              </button>
+              <button className={view === "progress" ? "on" : ""} disabled={inRound} onClick={() => setView("progress")}>
+                My progress
+              </button>
+            </nav>
           )}
+          <div className="account">
+            {me.user ? (
+              <>
+                {me.user.picture && <img src={me.user.picture} alt="" referrerPolicy="no-referrer" />}
+                <span className="account-name">{me.user.name || me.user.email}</span>
+                <button className="btn-small" onClick={signOut} disabled={inRound}>
+                  Sign out
+                </button>
+              </>
+            ) : (
+              me.auth_enabled && (
+                <a className="btn-small solid" href="/api/auth/login">
+                  Sign in with Google
+                </a>
+              )
+            )}
+          </div>
         </div>
       </header>
 
@@ -95,8 +137,9 @@ export default function App() {
             {error}
           </div>
         )}
-        {phase === "setup" && <Setup onStart={start} loading={loading} last={config} />}
-        {phase === "question" && question && (
+        {view === "progress" && <Progress user={me.user} authEnabled={me.auth_enabled} onPractice={() => setView("practice")} />}
+        {view === "practice" && phase === "setup" && <Setup onStart={start} loading={loading} last={config} />}
+        {view === "practice" && phase === "question" && question && (
           <QuestionView
             key={question.number}
             q={question}
@@ -105,11 +148,17 @@ export default function App() {
             onQuit={() => submit({ answer: "quit" })}
           />
         )}
-        {phase === "feedback" && feedback && (
+        {view === "practice" && phase === "feedback" && feedback && (
           <FeedbackView fb={feedback} isLast={next?.status === "finished"} onNext={goNext} />
         )}
-        {phase === "results" && finished && (
-          <Results data={finished} onAgain={() => setPhase("setup")} />
+        {view === "practice" && phase === "results" && finished && (
+          <Results
+            data={finished}
+            signedIn={!!me.user}
+            authEnabled={me.auth_enabled}
+            onAgain={() => setPhase("setup")}
+            onProgress={() => setView("progress")}
+          />
         )}
       </main>
     </div>

@@ -2,6 +2,7 @@
 
 Run:  uvicorn main:app --reload --port 8000
 """
+import os
 import uuid
 from typing import Literal
 
@@ -9,14 +10,27 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from langgraph.types import Command
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+from starlette.middleware.sessions import SessionMiddleware
 
+import auth
+from db import Interview, User, get_db, history_summary, list_interviews, save_interview
 from graph import build_graph, initial_state
 
 app = FastAPI(title="Interview Coach API")
+# The signed cookie that remembers who is logged in. It only holds the user id, and is signed with SECRET_KEY.
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=os.getenv("SECRET_KEY", "dev-only-change-me"),
+    https_only=os.getenv("COOKIE_SECURE", "false").lower() == "true",
+    same_site="lax",
+    max_age=14 * 24 * 3600,
+)
+app.include_router(auth.router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -94,7 +108,12 @@ def start_session(req: StartRequest):
 
 
 @app.post("/api/sessions/{session_id}/answer")
-def answer(session_id: str, req: AnswerRequest):
+def answer(
+    session_id: str,
+    req: AnswerRequest,
+    user: User | None = Depends(auth.current_user),
+    db: Session = Depends(get_db),
+):
     graph = get_graph()
     snapshot = graph.get_state(cfg(session_id))
     if not snapshot.values:
@@ -110,4 +129,61 @@ def answer(session_id: str, req: AnswerRequest):
 
     transcript = result.get("transcript", [])
     feedback = transcript[-1] if len(transcript) > before else None
-    return shape(session_id, result, feedback)
+    reply = shape(session_id, result, feedback)
+
+    if reply["status"] == "finished":
+        # Signed-in players get the interview saved to the database. Guests just see the results.
+        reply["saved"] = False
+        if user is not None:
+            try:
+                values = graph.get_state(cfg(session_id)).values
+                reply["saved"] = save_interview(db, user.id, session_id, values) is not None
+            except Exception:
+                db.rollback()  # never lose the results screen because the database had a problem
+    return reply
+
+
+# --- Progress history (signed-in users only) -------------------------------------
+def interview_row(i: Interview) -> dict:
+    return {
+        "id": i.id,
+        "role": i.role,
+        "experience": i.experience,
+        "mode": i.mode,
+        "format": i.format,
+        "score": round(i.score, 1),
+        "correct": i.correct,
+        "total": i.total,
+        "date": i.created_at.isoformat(),
+    }
+
+
+@app.get("/api/history")
+def history(user: User = Depends(auth.require_user), db: Session = Depends(get_db)):
+    return {
+        "summary": history_summary(db, user.id),
+        "interviews": [interview_row(i) for i in list_interviews(db, user.id)],
+    }
+
+
+@app.get("/api/history/{interview_id}")
+def history_detail(interview_id: str, user: User = Depends(auth.require_user), db: Session = Depends(get_db)):
+    interview = db.get(Interview, interview_id)
+    if interview is None or interview.user_id != user.id:  # other people's interviews look like they do not exist
+        raise HTTPException(404, "Interview not found")
+    return {
+        **interview_row(interview),
+        "report": interview.report,
+        "answers": [
+            {c.name: getattr(a, c.name) for c in a.__table__.columns if c.name not in ("id", "interview_id")}
+            for a in interview.answers
+        ],
+    }
+
+
+@app.delete("/api/history")
+def delete_history(user: User = Depends(auth.require_user), db: Session = Depends(get_db)):
+    for interview in list_interviews(db, user.id, limit=100000):
+        db.delete(interview)  # the ORM also deletes each interview's answers
+    db.commit()
+    return {"ok": True}

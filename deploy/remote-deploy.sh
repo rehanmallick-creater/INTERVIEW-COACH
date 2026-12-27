@@ -16,10 +16,12 @@ $COMPOSE up -d --remove-orphans
 docker image prune -f > /dev/null
 $COMPOSE ps
 
+# Ask nginx (inside the frontend container) for /api/health. That request travels
+# nginx -> backend, so one check proves both containers work together.
 echo "Waiting for the app to answer..."
 ok=0
 for i in $(seq 1 20); do
-  if curl -fsS http://localhost/api/health > /dev/null; then
+  if $COMPOSE exec -T frontend wget -qO- http://127.0.0.1/api/health > /dev/null 2>&1; then
     ok=1
     break
   fi
@@ -27,9 +29,19 @@ for i in $(seq 1 20); do
 done
 
 if [ "$ok" != 1 ]; then
-  echo "Health check FAILED. Last backend and frontend logs:"
+  echo "Health check FAILED. Last logs:"
   $COMPOSE logs --tail 50
   exit 1
+fi
+
+# Informational only: does the public HTTPS address work yet? (It needs DNS and a certificate.)
+DOMAIN=$(grep -E '^DOMAIN=' .env | cut -d= -f2- || true)
+if [ -n "$DOMAIN" ]; then
+  if curl -fsS --max-time 15 "https://$DOMAIN/api/health" > /dev/null 2>&1; then
+    echo "Public check OK: https://$DOMAIN"
+  else
+    echo "Note: https://$DOMAIN did not answer yet. DNS or the certificate may still be settling."
+  fi
 fi
 
 echo "Deployed image tag: $IMAGE_TAG"

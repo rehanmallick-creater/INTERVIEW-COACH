@@ -1,17 +1,61 @@
 # Production stack: pulls ready-made images from ECR instead of building on the server.
 # The deploy workflow sets REGISTRY and IMAGE_TAG. For local development keep using docker-compose.yml.
+# The server's .env file (never in the repo) must contain DOMAIN, POSTGRES_PASSWORD, SECRET_KEY,
+# GROQ_API_KEY and MODEL, plus the Google and BASE_URL settings for login.
+#
+# Traffic path:  browser --https--> caddy --> frontend (nginx) --/api--> backend --> db
 services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: coach
+      POSTGRES_DB: coach
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Add POSTGRES_PASSWORD to the .env file on the server}
+    volumes:
+      - pgdata:/var/lib/postgresql/data # lives on the server's disk, so it survives redeploys
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U coach -d coach"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
   backend:
     image: ${REGISTRY}/interview-coach-backend:${IMAGE_TAG:-latest}
-    env_file: .env # GROQ_API_KEY, MODEL (lives only on the server, never in the repo)
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://coach:${POSTGRES_PASSWORD}@db:5432/coach
+    depends_on:
+      db:
+        condition: service_healthy
     restart: unless-stopped
     expose:
       - "8000"
 
   frontend:
     image: ${REGISTRY}/interview-coach-frontend:${IMAGE_TAG:-latest}
-    ports:
-      - "80:80"
     depends_on:
       - backend
     restart: unless-stopped
+    expose:
+      - "80" # only caddy talks to it
+
+  # Caddy is the front door: it gets a free HTTPS certificate from Let's Encrypt for DOMAIN,
+  # renews it automatically, redirects http to https, and passes requests on to the frontend.
+  caddy:
+    image: caddy:2
+    command: caddy reverse-proxy --from ${DOMAIN:?Add DOMAIN (for example prepdojo.online) to the .env file on the server} --to frontend:80
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data # keeps the certificate, so it is not re-requested on every deploy
+      - caddy_config:/config
+    depends_on:
+      - frontend
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

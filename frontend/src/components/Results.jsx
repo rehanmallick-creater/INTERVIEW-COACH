@@ -3,7 +3,7 @@ import { mean } from "../lib/labels.js";
 
 const barLevel = (avg) => (avg >= 7 ? "good" : avg >= 4 ? "ok" : "low");
 
-export default function Results({ data, onAgain }) {
+export default function Results({ data, signedIn, authEnabled, onAgain, onProgress }) {
   const t = data.transcript;
 
   if (t.length === 0) {
@@ -69,6 +69,21 @@ export default function Results({ data, onAgain }) {
           <ReactMarkdown>{data.report}</ReactMarkdown>
         </div>
       </div>
+
+      {data.saved && (
+        <p className="saved-note">
+          Saved to your history.{" "}
+          <button className="btn link" onClick={onProgress}>
+            See my progress
+          </button>
+        </p>
+      )}
+      {!signedIn && authEnabled && (
+        <p className="saved-note">
+          This interview wasn't saved. <a href="/api/auth/login">Sign in with Google</a> before your next one to keep
+          your history.
+        </p>
+      )}
 
       <div className="actions">
         <button className="btn primary" onClick={onAgain}>

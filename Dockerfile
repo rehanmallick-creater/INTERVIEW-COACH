@@ -11,7 +11,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY graph.py main.py ./
+COPY graph.py main.py db.py auth.py ./
 
 # Don't run as root inside the container.
 RUN useradd --create-home app && chown -R app /app
