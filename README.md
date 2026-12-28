@@ -1,7 +1,16 @@
-# Interview Coach
+# Prepdojo
 
-Practice interviews for a chosen role, with Google sign-in and a saved progress history. Pick a **mode** (Easy, Medium, Hard or Adaptive) and a **question style**
-(MCQ, written, or mixed). Get instant feedback after each answer and a study-plan report at the end.
+[![CI](https://github.com/rehanmallick-creater/INTERVIEW-COACH/actions/workflows/ci.yml/badge.svg)](https://github.com/rehanmallick-creater/INTERVIEW-COACH/actions/workflows/ci.yml)
+
+**Live: https://prepdojo.online**
+
+An AI interview-practice app. Pick a role, a difficulty (Easy, Medium, Hard or Adaptive) and a question style
+(multiple choice, written, or mixed). Get instant feedback after every answer and a study-plan report at the end.
+Sign in with Google to save your history and see your weak topics over time.
+
+| Choose your mode | Instant feedback | Track your progress |
+|---|---|---|
+| ![Setup](docs/setup.png) | ![Feedback](docs/feedback.png) | ![Progress](docs/progress.png) |
 
 **Stack:** LangGraph + Groq · FastAPI · React + Vite · Docker · GitHub Actions · AWS (EC2, ECR, SSM)
 
