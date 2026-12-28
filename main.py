@@ -2,6 +2,7 @@
 
 Run:  uvicorn main:app --reload --port 8000
 """
+import logging
 import os
 import uuid
 from typing import Literal
@@ -18,8 +19,11 @@ from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
 
 import auth
+import ratelimit
 from db import Interview, User, get_db, history_summary, list_interviews, save_interview
 from graph import build_graph, initial_state
+
+log = logging.getLogger("coach")
 
 app = FastAPI(title="Interview Coach API")
 # The signed cookie that remembers who is logged in. It only holds the user id, and is signed with SECRET_KEY.
@@ -93,7 +97,7 @@ def health():
     return {"ok": True}
 
 
-@app.post("/api/sessions")
+@app.post("/api/sessions", dependencies=[Depends(ratelimit.limit_starts)])
 def start_session(req: StartRequest):
     graph = get_graph()
     session_id = uuid.uuid4().hex
@@ -102,12 +106,13 @@ def start_session(req: StartRequest):
             initial_state(req.role.strip(), req.experience.strip(), req.max_questions, req.mode, req.format),
             cfg(session_id),
         )
-    except Exception as e:
-        raise HTTPException(502, f"LLM call failed: {e}")
+    except Exception:
+        log.exception("LLM call failed")  # the details stay in the server log
+        raise HTTPException(502, "The AI service didn't respond. Please try again in a moment.")
     return shape(session_id, result)
 
 
-@app.post("/api/sessions/{session_id}/answer")
+@app.post("/api/sessions/{session_id}/answer", dependencies=[Depends(ratelimit.limit_answers)])
 def answer(
     session_id: str,
     req: AnswerRequest,
@@ -124,8 +129,9 @@ def answer(
     before = len(snapshot.values.get("transcript", []))
     try:
         result = graph.invoke(Command(resume={"answer": req.answer, "choice": req.choice}), cfg(session_id))
-    except Exception as e:
-        raise HTTPException(502, f"LLM call failed: {e}")
+    except Exception:
+        log.exception("LLM call failed")  # the details stay in the server log
+        raise HTTPException(502, "The AI service didn't respond. Please try again in a moment.")
 
     transcript = result.get("transcript", [])
     feedback = transcript[-1] if len(transcript) > before else None

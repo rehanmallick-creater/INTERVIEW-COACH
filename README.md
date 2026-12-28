@@ -50,6 +50,12 @@ Setup: Google Cloud Console, create a project, configure the OAuth consent scree
 Google account as a test user), then create an OAuth client of type *Web application* with the redirect URI
 `http://localhost:5173/api/auth/callback`. Put the client id and secret in `.env` (see `.env.example`).
 
+## Rate limits
+
+Each interview costs several AI calls, so the backend limits abuse (`ratelimit.py`): 10 interviews per visitor per hour,
+30 answers per visitor per minute, and 300 interviews for the whole site per rolling 24 hours. Visitors are identified
+by the IP address Caddy puts in `X-Forwarded-For`. All three numbers can be changed in `.env`.
+
 ## Run locally
 
 ```bash
@@ -60,7 +66,7 @@ cd frontend && npm install && npm run dev    # open http://localhost:5173 (not 1
 
 ## Tests
 
-`pip install -r requirements-dev.txt && pytest` (39 tests, no API key needed: a fake LLM stands in for Groq and a fake stands in for Google).
+`pip install -r requirements-dev.txt && pytest` (48 tests, no API key needed: a fake LLM stands in for Groq and a fake stands in for Google).
 Tests use an in-memory SQLite database. To run them on Postgres: `TEST_DATABASE_URL=postgresql+psycopg://user:pass@localhost/dbname pytest`.
 
 ## CI/CD

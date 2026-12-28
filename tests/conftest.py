@@ -5,6 +5,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.pool import StaticPool
 
 import db
+import ratelimit
 
 
 @pytest.fixture(autouse=True)
@@ -23,3 +24,9 @@ def database():
     db.set_engine(engine)
     yield engine
     engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def fresh_rate_limits():
+    """Rate-limit counters are global, so every test starts with empty ones."""
+    ratelimit.reset()
