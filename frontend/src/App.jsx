@@ -161,6 +161,10 @@ export default function App() {
           />
         )}
       </main>
+
+      <footer className="foot">
+        <a href="/privacy.html">Privacy</a> &nbsp; <a href="/terms.html">Terms</a>
+      </footer>
     </div>
   );
 }
